@@ -1,6 +1,10 @@
 name: tests
 
-on: [push]
+on:
+  push:
+    branches-ignore:
+      - main # main is tested by deploy.yml before deploying
+  workflow_call:
 
 jobs:
   tests:
