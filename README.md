@@ -44,3 +44,59 @@ Adminer runs at http://localhost:9090.
 - Username: root
 - Password: password
 - Database: recipes
+
+## Production deployment
+
+Production runs on a DigitalOcean droplet provisioned by the
+[server-infra](https://github.com/importbpy/server-infra) repository, behind its Caddy reverse proxy.
+
+Every push to `main` runs [.github/workflows/deploy.yml](.github/workflows/deploy.yml), which:
+
+1. runs the tests (`tests.yml`),
+2. builds the production image from the root [Dockerfile](Dockerfile) (FrankenPHP serving HTTP on port 80)
+   and pushes it to `ghcr.io/importbpy/recipes` tagged `latest` and with the commit SHA,
+3. syncs [deploy/docker-compose.yml](deploy/docker-compose.yml) and `deploy/backup/` to `/opt/recipes/`
+   on the droplet, pulls the image and restarts the stack.
+
+The app container starts as `recipes` on the shared `proxy-net` network, so Caddy proxies to it with
+`reverse_proxy recipes:80`. Database migrations run automatically when the container starts.
+
+Required repository secrets: `SERVER_IP` and `SSH_PRIVATE_KEY` (see the server-infra README).
+
+### Files on the droplet (`/opt/recipes`)
+
+| Path | Content |
+| --- | --- |
+| `.env` | Secrets, created manually from [deploy/.env.example](deploy/.env.example) (`chmod 600`) |
+| `data/mysql/` | MySQL data directory |
+| `data/images/` | Uploaded recipe images (mounted to `public/images`) |
+| `backups/db/`, `backups/images/` | Daily database and image backups |
+
+### Migrating from the old server
+
+1. Create the app directory as root (the `deploy` user cannot create directories in `/opt`):
+   ```
+   ssh root@<SERVER_IP> 'install -d -m 0755 -o deploy -g deploy /opt/recipes'
+   ```
+   Then create `/opt/recipes/.env` from [deploy/.env.example](deploy/.env.example).
+   Reuse `APP_SECRET` from the old server.
+2. Add the `SERVER_IP` and `SSH_PRIVATE_KEY` repository secrets and run the `deploy` workflow
+   (push to `main` or trigger it manually). The stack starts with an empty, migrated database.
+3. Dump the database on the old server and copy it over:
+   ```
+   mysqldump --single-transaction -u root -p recipes | gzip > recipes.sql.gz
+   scp recipes.sql.gz deploy@<SERVER_IP>:/opt/recipes/
+   ```
+4. Copy uploaded images from the old server's `public/images/` directory:
+   ```
+   rsync -avz <old-server>:<path-to-recipes>/public/images/ deploy@<SERVER_IP>:/opt/recipes/data/images/
+   ```
+5. Import the dump on the new droplet with the app stopped:
+   ```
+   cd /opt/recipes
+   docker compose stop recipes
+   gunzip -c recipes.sql.gz | docker compose exec -T database sh -c 'mysql -u root -p"$MYSQL_ROOT_PASSWORD" "$MYSQL_DATABASE"'
+   docker compose start recipes
+   ```
+   The container fixes ownership of the copied images on start and runs any pending migrations.
+6. Enable the site block in the server-infra `Caddyfile` and point the domain's DNS to the new droplet.

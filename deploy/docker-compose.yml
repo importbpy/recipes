@@ -1,0 +1,103 @@
+# Production stack, synced to /opt/recipes on the droplet by .github/workflows/deploy.yml.
+# Secrets are read from /opt/recipes/.env (see deploy/.env.example).
+services:
+  recipes:
+    image: ${APP_IMAGE:-ghcr.io/importbpy/recipes:latest}
+    container_name: recipes
+    restart: unless-stopped
+    environment:
+      APP_ENV: prod
+      APP_SECRET: ${APP_SECRET:?Set APP_SECRET in /opt/recipes/.env}
+      DATABASE_URL: mysql://${MYSQL_USER:-recipes}:${MYSQL_PASSWORD}@database:3306/${MYSQL_DATABASE:-recipes}?serverVersion=8.0
+      ENABLE_REGISTRATIONS: ${ENABLE_REGISTRATIONS:-true}
+      SENTRY_DSN: ${SENTRY_DSN:-}
+      # Caddy (server-infra) reaches the app over the proxy-net Docker bridge
+      TRUSTED_PROXIES: 127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16
+    volumes:
+      - ./data/images:/app/public/images
+    depends_on:
+      database:
+        condition: service_healthy
+    networks:
+      - proxy-net
+      - internal
+
+  database:
+    container_name: recipes_database
+    image: mysql:8.0.33
+    restart: unless-stopped
+    command:
+      - --default-authentication-plugin=mysql_native_password
+      # Keep memory usage low on the 1 GB droplet
+      - --performance-schema=OFF
+      - --innodb-buffer-pool-size=128M
+      - --max-connections=30
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Set MYSQL_ROOT_PASSWORD in /opt/recipes/.env}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-recipes}
+      MYSQL_USER: ${MYSQL_USER:-recipes}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?Set MYSQL_PASSWORD in /opt/recipes/.env}
+    volumes:
+      - ./data/mysql:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h localhost -u root -p$${MYSQL_ROOT_PASSWORD} || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    networks:
+      - internal
+
+  db-backup:
+    container_name: recipes_db_backup
+    image: databack/mysql-backup:1.5.0
+    restart: unless-stopped
+    user: "0" # avoid host permission issues on the bind-mounted ./backups/db directory
+    depends_on:
+      database:
+        condition: service_healthy
+    environment:
+      DB_SERVER: database
+      DB_PORT: 3306
+      DB_USER: root
+      DB_PASS: ${MYSQL_ROOT_PASSWORD}
+      DB_DUMP_INCLUDE: ${MYSQL_DATABASE:-recipes}
+      DB_DUMP_TARGET: /backup
+      DB_DUMP_CRON: ${BACKUP_CRON_SCHEDULE:-0 2 * * *}
+      DB_DUMP_RETENTION: ${BACKUP_RETENTION_DAYS:-7}d
+      COMPRESSION: gzip
+    volumes:
+      - ./backups/db:/backup
+    command: dump
+    networks:
+      - internal
+
+  images-backup:
+    container_name: recipes_images_backup
+    image: alpine:3.20
+    restart: unless-stopped
+    environment:
+      BACKUP_DIR: /backups
+      IMAGES_DIR: /images
+      BACKUP_RETENTION_DAYS: ${BACKUP_RETENTION_DAYS:-7}
+      CRON_SCHEDULE: ${BACKUP_CRON_SCHEDULE:-0 2 * * *}
+      BACKUP_ON_START: ${BACKUP_ON_START:-false}
+    volumes:
+      - ./data/images:/images:ro
+      - ./backups/images:/backups
+      - ./backup/images-backup.sh:/images-backup.sh:ro
+    entrypoint: /bin/sh
+    command:
+      - -c
+      - |
+        echo "$$CRON_SCHEDULE sh /images-backup.sh >> /var/log/images_backup.log 2>&1" > /etc/crontabs/root
+        [ "$$BACKUP_ON_START" = "true" ] && sh /images-backup.sh
+        crond -f -l 2
+    network_mode: none
+
+networks:
+  proxy-net:
+    external: true
+  internal:
+    driver: bridge
+    internal: true
