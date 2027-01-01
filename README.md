@@ -71,6 +71,38 @@ Required repository secrets: `SERVER_IP` and `SSH_PRIVATE_KEY` (see the server-i
 | `data/mysql/` | MySQL data directory |
 | `data/images/` | Uploaded recipe images (mounted to `public/images`) |
 | `backups/db/`, `backups/images/` | Daily database and image backups |
+| `rclone/rclone.conf` | Dropbox credentials for the off-site backup upload |
+
+### Off-site backups (Dropbox)
+
+`db-backup` and `images-backup` write daily backups to `/opt/recipes/backups/` at 02:00 UTC and keep 7 days.
+At 03:00 UTC `backup-upload` copies them with rclone to Dropbox (`dropbox:recipes`) and deletes uploads
+older than 30 days (`BACKUP_REMOTE_RETENTION_DAYS`).
+
+One-time setup:
+
+1. Create a Dropbox app at https://www.dropbox.com/developers/apps with **Scoped access** and **App folder**
+   access, so the server can only touch its own folder (`Apps/<app name>/`).
+   - Permissions tab: enable `files.metadata.write`, `files.content.write` and `files.content.read`, then submit.
+   - Settings tab: add the redirect URI `http://localhost:53682/` and note the app key and secret.
+2. On your local machine (needs a browser) authorize rclone and copy the printed token JSON:
+   ```
+   rclone authorize "dropbox" "<app key>" "<app secret>"
+   ```
+3. On the droplet create `/opt/recipes/rclone/rclone.conf` (`chmod 600`):
+   ```
+   [dropbox]
+   type = dropbox
+   client_id = <app key>
+   client_secret = <app secret>
+   token = <token JSON from step 2>
+   ```
+4. Restart the service and run a first upload:
+   ```
+   cd /opt/recipes
+   docker compose restart backup-upload
+   docker compose exec backup-upload sh /upload-backups.sh
+   ```
 
 ### Migrating from the old server
 
