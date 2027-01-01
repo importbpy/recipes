@@ -95,6 +95,28 @@ services:
         crond -f -l 2
     network_mode: none
 
+  backup-upload:
+    container_name: recipes_backup_upload
+    image: rclone/rclone:1.71.2
+    restart: unless-stopped
+    environment:
+      BACKUP_DIR: /backups
+      BACKUP_REMOTE: ${BACKUP_REMOTE:-dropbox:recipes}
+      BACKUP_REMOTE_RETENTION_DAYS: ${BACKUP_REMOTE_RETENTION_DAYS:-30}
+      CRON_SCHEDULE: ${BACKUP_UPLOAD_CRON_SCHEDULE:-0 3 * * *}
+    volumes:
+      - ./backups:/backups:ro
+      # rclone refreshes the Dropbox token and writes it back, so this must stay writable
+      - ./rclone:/config/rclone
+      - ./backup/upload-backups.sh:/upload-backups.sh:ro
+    entrypoint: /bin/sh
+    # crond does not pass the container environment to jobs, so the values are baked into the crontab line
+    command:
+      - -c
+      - |
+        echo "$$CRON_SCHEDULE BACKUP_DIR='$$BACKUP_DIR' BACKUP_REMOTE='$$BACKUP_REMOTE' BACKUP_REMOTE_RETENTION_DAYS='$$BACKUP_REMOTE_RETENTION_DAYS' sh /upload-backups.sh > /proc/1/fd/1 2>&1" > /etc/crontabs/root
+        exec crond -f -l 2
+
 networks:
   proxy-net:
     external: true
